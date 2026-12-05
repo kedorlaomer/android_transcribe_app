@@ -4,12 +4,17 @@
 //
 //   encoder-ep.onnx, encoder.bin   log-mel [1,128,3000] -> cross-attention K/V
 //   decoder-ep.onnx, decoder.bin   one token per call, 199-token self cache
-//   qnn.cfg                        the encoder input's quantization
+//   qnn.cfg                        the encoder input's quantization, and
+//                                  optionally the logits' (for language
+//                                  probabilities)
 //
 // The .onnx files only wrap the context binaries (.bin) in an EPContext node.
 // Inputs and outputs are quantized: the mel is uint16, the K/V caches uint8
 // (zero point 128), the attention mask uint16 (65535 = attend, 0 = masked).
-// Decoding is greedy. src/qnn.rs computes the mel and turns tokens into text.
+// Decoding is greedy. A run is split in two so the caller can look at the
+// language token's distribution before choosing the language: qw_encode
+// runs the encoder and the start-of-transcript step, qw_decode the rest.
+// src/qnn.rs computes the mel and turns tokens into text.
 #include <onnxruntime_cxx_api.h>
 
 #include <algorithm>
@@ -77,6 +82,9 @@ struct qw_model {
     Ort::Session encoder{nullptr}, decoder{nullptr};
     float input_scale = 0;
     int input_zero_point = 0;
+    // The logits' quantization; 0 if qnn.cfg doesn't give it.
+    float logits_scale = 0;
+    int logits_offset = 0;
     Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
     std::vector<uint16_t> mel_q = std::vector<uint16_t>(size_t(kMelBins) * kMelFrames);
@@ -87,6 +95,10 @@ struct qw_model {
     std::vector<uint16_t> mask = std::vector<uint16_t>(kMask);
 
     std::vector<std::string> enc_out_names, dec_in_names, dec_out_names;
+
+    // Decoder state between qw_encode and qw_decode.
+    std::vector<std::vector<uint8_t>> * in = nullptr, * next = nullptr;
+    int position = 0;
 
     // One decoder step: feeds `token` at `position`, reads the logits and
     // swaps the self caches. `in` is the cache holding the previous steps.
@@ -137,6 +149,8 @@ qw_model * qw_open(const char * dir, char * err, size_t err_len) {
             auto key = line.substr(0, eq), value = line.substr(eq + 1);
             if (key == "input_scale") m->input_scale = std::stof(value);
             if (key == "input_zero_point") m->input_zero_point = std::stoi(value);
+            if (key == "logits_scale") m->logits_scale = std::stof(value);
+            if (key == "logits_offset") m->logits_offset = std::stoi(value);
         }
         if (m->input_scale <= 0) throw std::runtime_error(std::string(dir) + "/qnn.cfg: no input_scale");
 
@@ -166,13 +180,12 @@ qw_model * qw_open(const char * dir, char * err, size_t err_len) {
 
 void qw_close(qw_model * m) { delete m; }
 
-// Transcribes one 30 s window. `mel` is Whisper's normalised log-mel,
-// 128 x 3000 floats, row-major by mel bin. `lang` is the language token
-// (50259..50358), or < 0 to detect it, which writes the detected token to
-// `*detected`. Writes up to `max_out` text tokens to `out` and returns their
-// count, or -1 with `err` set.
-int qw_run(qw_model * m, const float * mel, int lang, int translate, int * out, int max_out, int * detected,
-           double * enc_ms, double * dec_ms, char * err, size_t err_len) {
+// Encodes one 30 s window and feeds the start-of-transcript token. `mel` is
+// Whisper's normalised log-mel, 128 x 3000 floats, row-major by mel bin.
+// Writes the language tokens' (50259..50358) logits to `lang_logits` (100
+// floats; raw quantized values if qnn.cfg has no logits scale) and returns 0,
+// or -1 with `err` set. qw_decode continues the run.
+int qw_encode(qw_model * m, const float * mel, float * lang_logits, double * enc_ms, char * err, size_t err_len) {
     try {
         for (size_t i = 0; i < m->mel_q.size(); ++i) {
             const float q = std::nearbyint(mel[i] / m->input_scale) + m->input_zero_point;
@@ -191,16 +204,33 @@ int qw_run(qw_model * m, const float * mel, int lang, int translate, int * out, 
             }
             m->encoder.Run(Ort::RunOptions{nullptr}, in_names, &mel_value, 1, out_names.data(), outs.data(), outs.size());
         }
-        *enc_ms = ms_since(t0);
-
-        t0 = std::chrono::steady_clock::now();
         for (auto & b : m->self_a) std::fill(b.begin(), b.end(), kCacheZero);
         std::fill(m->mask.begin(), m->mask.end(), kMasked);
-        auto * in = &m->self_a, * next = &m->self_b;
-        int position = 0;
-        m->step(kSot, position++, in, next);
-        if (lang < 0) lang = m->argmax(kFirstLang, kLastLang);
-        *detected = lang;
+        m->in = &m->self_a;
+        m->next = &m->self_b;
+        m->position = 0;
+        m->step(kSot, m->position++, m->in, m->next);
+        const float scale = m->logits_scale > 0 ? m->logits_scale : 1.0f;
+        const int offset = m->logits_scale > 0 ? m->logits_offset : 0;
+        for (int t = kFirstLang; t <= kLastLang; ++t) lang_logits[t - kFirstLang] = scale * float(m->logits[t] + offset);
+        *enc_ms = ms_since(t0);
+        return 0;
+    } catch (const std::exception & e) {
+        snprintf(err, err_len, "%s", e.what());
+        return -1;
+    }
+}
+
+// Decodes the window qw_encode encoded, in language `lang` (a language
+// token, 50259..50358). Writes up to `max_out` text tokens to `out` and
+// returns their count, or -1 with `err` set.
+int qw_decode(qw_model * m, int lang, int translate, int * out, int max_out, double * dec_ms, char * err,
+              size_t err_len) {
+    try {
+        if (m->in == nullptr) throw std::runtime_error("qw_decode without qw_encode");
+        auto t0 = std::chrono::steady_clock::now();
+        auto *& in = m->in, *& next = m->next;
+        int & position = m->position;
         const int prompt[] = {lang, translate ? kTranslate : kTranscribe, kNoTimestamps};
         for (int t : prompt) m->step(t, position++, in, next);
 
@@ -212,9 +242,11 @@ int qw_run(qw_model * m, const float * mel, int lang, int translate, int * out, 
             if (position >= kSelf) break;  // the self cache is full
             m->step(token, position++, in, next);
         }
+        in = nullptr;
         *dec_ms = ms_since(t0);
         return n;
     } catch (const std::exception & e) {
+        m->in = nullptr;
         snprintf(err, err_len, "%s", e.what());
         return -1;
     }

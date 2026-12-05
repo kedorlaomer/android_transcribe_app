@@ -67,6 +67,7 @@ pub unsafe extern "system" fn Java_dev_notune_transcribe_TranscribeFileActivity_
         .new_global_ref(&activity)
         .expect("Failed to ref activity");
 
+    engine::new_recording();
     let state = TranscribeFileState {
         target_ref: target_ref.clone(),
         session: Arc::new(Mutex::new(FileSession {

@@ -39,15 +39,20 @@ struct QwModel {
 extern "C" {
     fn qw_open(dir: *const c_char, err: *mut c_char, err_len: usize) -> *mut QwModel;
     fn qw_close(model: *mut QwModel);
-    fn qw_run(
+    fn qw_encode(
         model: *mut QwModel,
         mel: *const f32,
+        lang_logits: *mut f32,
+        enc_ms: *mut f64,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    fn qw_decode(
+        model: *mut QwModel,
         lang: c_int,
         translate: c_int,
         out: *mut c_int,
         max_out: c_int,
-        detected: *mut c_int,
-        enc_ms: *mut f64,
         dec_ms: *mut f64,
         err: *mut c_char,
         err_len: usize,
@@ -190,6 +195,8 @@ pub struct QnnWhisper {
     model: *mut QwModel,
     tokens: Tokens,
     mel: MelFrontEnd,
+    /// qnn.cfg gives the logits' quantization (see [`LanguageScores`]).
+    logits_calibrated: bool,
 }
 
 // The model is used by one thread at a time (the engine's mutex).
@@ -217,37 +224,69 @@ impl QnnWhisper {
         if model.is_null() {
             return Err(format!("NPU model {}: {}", dir.display(), err_string(&err)));
         }
-        Ok(QnnWhisper { model, tokens, mel })
+        let logits_calibrated = std::fs::read_to_string(dir.join("qnn.cfg"))
+            .map(|cfg| cfg.lines().any(|line| line.starts_with("logits_scale=")))
+            .unwrap_or(false);
+        if !logits_calibrated {
+            log::warn!("{}: qnn.cfg has no logits_scale; no language probabilities", dir.display());
+        }
+        Ok(QnnWhisper { model, tokens, mel, logits_calibrated })
     }
 
     /// Transcribes up to 30 s of 16 kHz audio (longer input is cut; the
     /// engine's runs are at most 15 s). `language` is a Whisper code like
     /// "de"; `None` detects it.
     pub fn transcribe(&mut self, samples: &[f32], language: Option<&str>, translate: bool) -> Result<String, String> {
-        let lang_token = match language {
-            Some(code) => {
-                let code = code.split('-').next().unwrap_or(code).to_ascii_lowercase();
-                let at = LANGUAGES.iter().position(|&l| l == code).ok_or_else(|| format!("unsupported language {}", code))?;
-                FIRST_LANG_TOKEN + at as i32
-            }
-            None => -1,
-        };
+        let lang_token = language.map(language_token).transpose()?;
+        let languages = self.encode(samples)?;
+        let lang_token = lang_token.unwrap_or_else(|| FIRST_LANG_TOKEN + languages.top() as i32);
+        self.decode(lang_token, translate)
+    }
+
+    /// Transcribes the audio the last [`QnnWhisper::encode`] encoded, in
+    /// `language` (a Whisper code like "de").
+    pub fn transcribe_encoded(&mut self, language: &str, translate: bool) -> Result<String, String> {
+        self.decode(language_token(language)?, translate)
+    }
+
+    /// First half of a run: computes the mel, runs the encoder and the
+    /// decoder's start-of-transcript step, and returns Whisper's language
+    /// scores. [`QnnWhisper::transcribe_encoded`] continues it.
+    pub fn encode(&mut self, samples: &[f32]) -> Result<LanguageScores, String> {
         let started = std::time::Instant::now();
         let mel = self.mel.features(samples);
         let mel_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let mut out = vec![0 as c_int; MAX_TOKENS];
-        let (mut detected, mut enc_ms, mut dec_ms) = (0 as c_int, 0.0f64, 0.0f64);
+        let mut logits = vec![0.0f32; LANGUAGES.len()];
+        let mut enc_ms = 0.0f64;
         let mut err = [0u8; 512];
-        let n = unsafe {
-            qw_run(
+        let rc = unsafe {
+            qw_encode(
                 self.model,
                 mel.as_ptr(),
+                logits.as_mut_ptr(),
+                &mut enc_ms,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        if rc < 0 {
+            return Err(format!("NPU run failed: {}", err_string(&err)));
+        }
+        log::info!("npu: mel {:.0} ms, encoder {:.0} ms", mel_ms, enc_ms);
+        Ok(LanguageScores { logits, calibrated: self.logits_calibrated })
+    }
+
+    fn decode(&mut self, lang_token: i32, translate: bool) -> Result<String, String> {
+        let mut out = vec![0 as c_int; MAX_TOKENS];
+        let mut dec_ms = 0.0f64;
+        let mut err = [0u8; 512];
+        let n = unsafe {
+            qw_decode(
+                self.model,
                 lang_token,
                 translate as c_int,
                 out.as_mut_ptr(),
                 out.len() as c_int,
-                &mut detected,
-                &mut enc_ms,
                 &mut dec_ms,
                 err.as_mut_ptr() as *mut c_char,
                 err.len(),
@@ -257,14 +296,60 @@ impl QnnWhisper {
             return Err(format!("NPU run failed: {}", err_string(&err)));
         }
         log::info!(
-            "npu: mel {:.0} ms, encoder {:.0} ms, decoder {:.0} ms ({} tokens, language {})",
-            mel_ms,
-            enc_ms,
+            "npu: decoder {:.0} ms ({} tokens, language {})",
             dec_ms,
             n,
-            LANGUAGES.get((detected - FIRST_LANG_TOKEN) as usize).unwrap_or(&"?")
+            LANGUAGES.get((lang_token - FIRST_LANG_TOKEN) as usize).unwrap_or(&"?")
         );
         Ok(self.tokens.text(&out[..n as usize]))
+    }
+}
+
+/// The language token for a Whisper code or tag ("de", "de-DE").
+fn language_token(code: &str) -> Result<i32, String> {
+    let code = code.split('-').next().unwrap_or(code).to_ascii_lowercase();
+    let at = LANGUAGES.iter().position(|&l| l == code).ok_or_else(|| format!("unsupported language {}", code))?;
+    Ok(FIRST_LANG_TOKEN + at as i32)
+}
+
+/// Whisper's scores for the language token after start-of-transcript, one
+/// per [`LANGUAGES`] entry.
+pub struct LanguageScores {
+    logits: Vec<f32>,
+    /// False if the model directory's qnn.cfg doesn't give the logits'
+    /// quantization: the scores then still rank the languages but aren't
+    /// logits, so [`LanguageScores::probabilities`] isn't available.
+    calibrated: bool,
+}
+
+impl LanguageScores {
+    /// Index into [`LANGUAGES`] of the highest-scoring language.
+    fn top(&self) -> usize {
+        let mut best = 0;
+        for (i, &l) in self.logits.iter().enumerate() {
+            if l > self.logits[best] {
+                best = i;
+            }
+        }
+        best
+    }
+
+    /// Softmax over `allowed` (Whisper codes; unknown ones are left out), in
+    /// `allowed`'s order. `None` without calibrated scores.
+    pub fn probabilities(&self, allowed: &[&str]) -> Option<Vec<(String, f32)>> {
+        if !self.calibrated {
+            return None;
+        }
+        let picked: Vec<(String, f32)> = allowed
+            .iter()
+            .filter_map(|&code| {
+                let at = LANGUAGES.iter().position(|&l| l == code)?;
+                Some((code.to_string(), self.logits[at]))
+            })
+            .collect();
+        let max = picked.iter().map(|(_, l)| *l).fold(f32::MIN, f32::max);
+        let sum: f32 = picked.iter().map(|(_, l)| (l - max).exp()).sum();
+        Some(picked.into_iter().map(|(code, l)| (code, (l - max).exp() / sum)).collect())
     }
 }
 

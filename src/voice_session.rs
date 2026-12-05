@@ -115,6 +115,7 @@ pub fn start_recording(mut env: JNIEnv, state: &mut VoiceSessionState, auto_stop
         buffer_size: cpal::BufferSize::Default,
     };
 
+    engine::new_recording();
     // A new buffer rather than clearing the old one: the previous
     // recording's early-runs worker may still hold it.
     state.audio_buffer = Arc::new(Mutex::new(Vec::new()));

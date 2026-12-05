@@ -143,6 +143,7 @@ pub unsafe extern "system" fn Java_dev_notune_transcribe_VoiceRecognitionService
         }
     }
 
+    engine::new_recording();
     let now = Instant::now();
     let shared = Arc::new(Endpoint {
         audio_buffer: Mutex::new(Vec::new()),

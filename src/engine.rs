@@ -51,10 +51,26 @@ const LANGUAGE_MODELS: &[(&str, &str)] = &[
 /// for 98-100% of FLEURS clips and for all 29 chunks of the test dictation.
 const LANGID_MODEL: &str = "lang-id-voxlingua107-ecapa-Q8_0.gguf";
 /// Below this probability (over the four languages) a run keeps the previous
-/// run's language rather than trusting a guess.
+/// run's language from the same recording rather than trusting a guess.
 const LANGID_MIN_P: f32 = 0.5;
-/// Language assumed until a run has been identified confidently.
+/// Language assumed when a recording's first run can't be identified at all
+/// (e.g. under 0.5 s of audio).
 const LANGID_DEFAULT: &str = "en";
+/// File in the media directory (next to `models/`) to which each run's
+/// language decision is appended, for checking them without logcat. Started
+/// over once it grows past [`LANGUAGE_LOG_MAX`].
+const LANGUAGE_LOG: &str = "language.log";
+const LANGUAGE_LOG_MAX: u64 = 256 * 1024;
+
+/// Counts recordings (and shared files, subtitle sessions): a run's fallback
+/// language is only taken from earlier runs of the same one.
+static RECORDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Starts a new recording: its first run's language is identified without
+/// regard to the previous recording's.
+pub fn new_recording() {
+    RECORDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// NPU builds (`--features qnn`): per-language model directories that take
 /// the place of [`LANGUAGE_MODELS`]' files when present (see npu/README.md).
@@ -139,8 +155,11 @@ struct AutoLanguage {
     /// so alternating between two languages doesn't reload each time.
     spare: Option<(PathBuf, Backend)>,
     threads: i32,
-    /// Language of the last run, used when identification is unsure.
-    last: String,
+    /// Language of the recording's last run, used when identification is
+    /// unsure; `None` until a run of the current recording was identified.
+    last: Option<String>,
+    /// The [`RECORDING`] `last` belongs to.
+    recording: u64,
 }
 
 /// What runs a model: transcribe.cpp (CPU/GPU), or in NPU builds the
@@ -300,7 +319,8 @@ impl Engine {
             models_dir: models_dir.to_path_buf(),
             spare: None,
             threads,
-            last: LANGID_DEFAULT.to_string(),
+            last: None,
+            recording: RECORDING.load(std::sync::atomic::Ordering::SeqCst),
         });
         log::info!("engine: automatic language routing");
         Ok(engine)
@@ -334,11 +354,7 @@ impl Engine {
     /// and switches to its model. A decode loop at the end of the run's text
     /// is cut off (see [`crate::repetition`]).
     fn route_and_run(&mut self, samples: &[f32]) -> Result<String, String> {
-        if self.auto.is_some() {
-            let lang = self.identify(samples);
-            self.switch_to(&lang)?;
-        }
-        let text = self.run(samples)?;
+        let text = if self.auto.is_some() { self.run_auto(samples)? } else { self.run(samples)? };
         let trimmed = crate::repetition::trim_loop(&text);
         if trimmed.len() != text.len() {
             log::warn!(
@@ -350,29 +366,131 @@ impl Engine {
         Ok(trimmed)
     }
 
-    /// The run's language among [`LANGUAGE_MODELS`], or the previous run's
-    /// when identification fails (e.g. under 0.5 s of audio) or is unsure.
-    fn identify(&mut self, samples: &[f32]) -> String {
+    /// One run with automatic routing. The language is decided by the
+    /// language ID model and, in NPU builds with the stock model loaded, by
+    /// Whisper's own guess (see [`Engine::whisper_languages`]); the two are
+    /// combined as independent opinions. When the stock model already
+    /// encoded the audio and the language is one it transcribes, its
+    /// encoding is reused.
+    fn run_auto(&mut self, samples: &[f32]) -> Result<String, String> {
+        let langid = self.langid_languages(samples);
+        #[cfg(feature = "qnn")]
+        let (encoded, whisper) = match self.whisper_languages(samples) {
+            Some((path, scores)) => (Some(path), scores),
+            None => (None, None),
+        };
+        #[cfg(not(feature = "qnn"))]
+        let whisper = None;
+        let lang = self.decide_language(samples.len() as f64 / 16_000.0, langid, whisper);
+        self.switch_to(&lang)?;
+        #[cfg(feature = "qnn")]
+        if encoded.as_ref() == Some(&self.session_path) {
+            if let Backend::Npu(npu) = &mut self.session {
+                return npu.transcribe_encoded(&lang, false);
+            }
+        }
+        self.run(samples)
+    }
+
+    /// The language ID model's probabilities over [`LANGUAGE_MODELS`]'
+    /// languages, or `None` if it fails (e.g. under 0.5 s of audio).
+    fn langid_languages(&mut self, samples: &[f32]) -> Option<Vec<(String, f32)>> {
         let auto = self.auto.as_mut().expect("automatic routing");
         let allowed = LANGUAGE_MODELS.iter().map(|(lang, _)| lang.to_string()).collect();
         let options = transcribe_cpp::LangIdOptions { allowed: Some(allowed) };
         match auto.langid.run(samples, &options) {
-            Ok(result) => {
-                let top = result.candidates.first();
-                // VoxLingua107 labels Hebrew with the old code `iw`.
-                let code = top.map(|c| if c.code == "iw" { "he" } else { c.code.as_str() });
-                let p = top.map(|c| c.p).unwrap_or(0.0);
-                match code {
-                    Some(code) if p >= LANGID_MIN_P => {
-                        log::info!("language: {} (p={:.2})", code, p);
-                        auto.last = code.to_string();
-                    }
-                    _ => log::info!("language unsure ({:?}, p={:.2}); keeping {}", code, p, auto.last),
-                }
+            Ok(result) => Some(
+                result
+                    .candidates
+                    .iter()
+                    // VoxLingua107 labels Hebrew with the old code `iw`.
+                    .map(|c| (if c.code == "iw" { "he" } else { c.code.as_str() }.to_string(), c.p))
+                    .collect(),
+            ),
+            Err(e) => {
+                log::info!("language ID failed ({})", e);
+                None
             }
-            Err(e) => log::info!("language ID failed ({}); keeping {}", e, auto.last),
         }
-        auto.last.clone()
+    }
+
+    /// NPU builds: Whisper's own language probabilities over
+    /// [`LANGUAGE_MODELS`]' languages, from the stock model (the English
+    /// one) if it is loaded as the current or the spare model. The
+    /// fine-tunes aren't asked: they were trained on one language each, so
+    /// their guess says little. Returns the model's path, since it now holds
+    /// the encoded audio, and the probabilities if its qnn.cfg allows them.
+    #[cfg(feature = "qnn")]
+    fn whisper_languages(&mut self, samples: &[f32]) -> Option<(PathBuf, Option<Vec<(String, f32)>>)> {
+        let auto = self.auto.as_mut().expect("automatic routing");
+        let stock = language_model_path(&auto.models_dir, Some("en"))?;
+        let backend = if stock == self.session_path {
+            &mut self.session
+        } else {
+            match auto.spare.as_mut() {
+                Some((path, backend)) if *path == stock => backend,
+                _ => return None,
+            }
+        };
+        let Backend::Npu(npu) = backend else { return None };
+        match npu.encode(samples) {
+            Ok(scores) => {
+                let allowed: Vec<&str> = LANGUAGE_MODELS.iter().map(|(lang, _)| *lang).collect();
+                Some((stock, scores.probabilities(&allowed)))
+            }
+            Err(e) => {
+                log::warn!("Whisper language check failed: {}", e);
+                None
+            }
+        }
+    }
+
+    /// The run's language among [`LANGUAGE_MODELS`]: the most likely one
+    /// under both opinions (their product, renormalized), unless it is below
+    /// [`LANGID_MIN_P`] and an earlier run of the same recording has a
+    /// language, which is then kept. Each decision is logged, also to
+    /// [`LANGUAGE_LOG`].
+    fn decide_language(
+        &mut self,
+        samples_secs: f64,
+        langid: Option<Vec<(String, f32)>>,
+        whisper: Option<Vec<(String, f32)>>,
+    ) -> String {
+        let auto = self.auto.as_mut().expect("automatic routing");
+        let recording = RECORDING.load(std::sync::atomic::Ordering::SeqCst);
+        if auto.recording != recording {
+            auto.recording = recording;
+            auto.last = None;
+        }
+        let combined = combine_opinions(langid.as_deref(), whisper.as_deref());
+        let top = combined
+            .iter()
+            .cloned()
+            .fold(None::<(String, f32)>, |best, c| match best {
+                Some(b) if b.1 >= c.1 => Some(b),
+                _ => Some(c),
+            });
+        let (decision, how) = match (&top, &auto.last) {
+            (Some((code, p)), _) if *p >= LANGID_MIN_P => (code.clone(), "identified"),
+            (Some((code, _)), None) => (code.clone(), "first run, unsure"),
+            (_, Some(last)) => (last.clone(), "unsure, kept the recording's"),
+            (None, None) => (LANGID_DEFAULT.to_string(), "unidentified, default"),
+        };
+        auto.last = Some(decision.clone());
+        let line = format!(
+            "{:.1}s: {} ({}; combined {}; langid {}; whisper {})",
+            samples_secs,
+            decision,
+            how,
+            format_probabilities(&combined),
+            langid.as_deref().map_or("-".to_string(), format_probabilities),
+            whisper.as_deref().map_or("-".to_string(), format_probabilities),
+        );
+        log::info!("{}", line);
+        if let Some(media) = auto.models_dir.parent() {
+            append_language_log(&media.join(LANGUAGE_LOG), &line);
+        }
+        decision
     }
 
     /// Makes the current session the one for `lang`'s model, swapping in the
@@ -383,6 +501,25 @@ impl Engine {
         let path = language_model_path(&auto.models_dir, Some(lang)).ok_or_else(|| format!("no model for {}", lang))?;
         let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if path == self.session_path {
+            return Ok(());
+        }
+        // The stock model stays loaded as the spare when switching between
+        // fine-tunes: in NPU builds it gives Whisper's language opinion (see
+        // Engine::whisper_languages).
+        let stock = language_model_path(&auto.models_dir, Some(LANGID_DEFAULT));
+        let spare_is_stock = auto.spare.as_ref().map(|(p, _)| p) == stock.as_ref();
+        if cfg!(feature = "qnn") && spare_is_stock && stock.as_ref() != Some(&path) {
+            // Make the stock model current while the old model is freed and
+            // the new one loaded, so a failed load leaves a usable engine.
+            let (stock_path, stock_session) = auto.spare.take().expect("spare is the stock model");
+            self.session_path = stock_path;
+            drop(std::mem::replace(&mut self.session, stock_session));
+            let started = std::time::Instant::now();
+            let session = open_backend(&path, auto.threads)?;
+            log::info!("loaded {} in {:.2}s", file, started.elapsed().as_secs_f64());
+            let stock_path = std::mem::replace(&mut self.session_path, path);
+            let stock_session = std::mem::replace(&mut self.session, session);
+            auto.spare = Some((stock_path, stock_session));
             return Ok(());
         }
         let (path, session) = match auto.spare.take() {
@@ -447,6 +584,58 @@ impl Engine {
                 Err(e) => return Err(e.to_string()),
             }
         }
+    }
+}
+
+/// Product of the two opinions per language (a missing opinion counts as
+/// no preference), renormalized: the combined probabilities over
+/// [`LANGUAGE_MODELS`]' languages, empty if neither is available.
+fn combine_opinions(a: Option<&[(String, f32)]>, b: Option<&[(String, f32)]>) -> Vec<(String, f32)> {
+    if a.is_none() && b.is_none() {
+        return Vec::new();
+    }
+    let p = |opinion: Option<&[(String, f32)]>, code: &str| match opinion {
+        Some(ps) => ps.iter().find(|(c, _)| c == code).map_or(0.0, |(_, p)| *p),
+        None => 1.0,
+    };
+    let mut codes: Vec<&str> = LANGUAGE_MODELS.iter().map(|(lang, _)| *lang).collect();
+    codes.dedup();
+    let products: Vec<(String, f32)> = codes.iter().map(|&c| (c.to_string(), p(a, c) * p(b, c))).collect();
+    let sum: f32 = products.iter().map(|(_, p)| p).sum();
+    if sum <= 0.0 {
+        return Vec::new();
+    }
+    products.into_iter().map(|(c, p)| (c, p / sum)).collect()
+}
+
+/// "de 0.81 en 0.17 ..." in descending order of probability.
+fn format_probabilities(ps: &[(String, f32)]) -> String {
+    let mut ps = ps.to_vec();
+    ps.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let parts: Vec<String> = ps.iter().map(|(c, p)| format!("{} {:.2}", c, p)).collect();
+    if parts.is_empty() {
+        "-".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// Appends a timestamped line to `path` (see [`LANGUAGE_LOG`]).
+fn append_language_log(path: &Path, line: &str) {
+    use std::io::Write;
+    let too_big = std::fs::metadata(path).map(|m| m.len() > LANGUAGE_LOG_MAX).unwrap_or(false);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!too_big)
+        .truncate(too_big)
+        .open(path);
+    let secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = file {
+        let _ = writeln!(file, "{} {}", secs, line);
     }
 }
 

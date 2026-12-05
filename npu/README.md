@@ -41,9 +41,16 @@ The NPU models sit next to the GGUF models in
 
 Each language directory holds `encoder-ep.onnx`, `encoder.bin`,
 `decoder-ep.onnx`, `decoder.bin` (about 1 GB together) and `qnn.cfg` (the
-encoder input's quantization). A language whose directory is present uses
-the NPU; otherwise its GGUF file is used as before. Language detection
-(automatic language) still runs on the CPU with the VoxLingua107 model.
+encoder input's quantization, and the logits' as `logits_scale` /
+`logits_offset`, read from the `logits` tensor in `decoder.bin`). A language
+whose directory is present uses the NPU; otherwise its GGUF file is used as
+before.
+
+With the language on automatic, the VoxLingua107 model (on the CPU) and, when
+`qnn-en/` is loaded, Whisper's own language guess decide each run's language
+together; without the logits' quantization in `qnn-en/qnn.cfg`, only
+VoxLingua107 does. Each decision is appended to `language.log` in the media
+directory, next to `models/`.
 
 How they were made:
 

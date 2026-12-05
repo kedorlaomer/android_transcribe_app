@@ -116,6 +116,7 @@ pub unsafe extern "system" fn Java_dev_notune_transcribe_LiveSubtitleService_ini
         Err(_) => return,
     };
 
+    engine::new_recording();
     let (tx, rx) = crossbeam_channel::unbounded::<Job>();
     let worker_busy = Arc::new(AtomicBool::new(false));
     let total_pushed = Arc::new(AtomicU64::new(0));

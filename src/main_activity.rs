@@ -94,6 +94,7 @@ pub unsafe extern "system" fn Java_dev_notune_transcribe_MainActivity_benchmarkN
             }
         };
 
+        engine::new_recording();
         let started = std::time::Instant::now();
         let result = engine::transcribe_shared(&engine_arc, buffer);
         let compute_secs = started.elapsed().as_secs_f32();
