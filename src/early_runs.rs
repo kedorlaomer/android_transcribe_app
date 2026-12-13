@@ -83,19 +83,31 @@ impl EarlyRuns {
         Some(self.done_until..end)
     }
 
+    /// The text of the early runs finished so far, joined like
+    /// [`EarlyRuns::text`]. Never revised later: the final text starts with it
+    /// (unless a run fails and the recording is transcribed at once).
+    pub fn text_so_far(&self) -> String {
+        join(self.texts.iter().map(String::as_str))
+    }
+
     /// The whole text: the early runs' texts followed by `rest_text`, the
     /// text of [`EarlyRuns::rest`], joined like the runs of one transcription.
     pub fn text(self, rest_text: &str) -> String {
-        let mut text = String::new();
-        for piece in self.texts.iter().map(String::as_str).chain([rest_text]) {
-            let piece = piece.trim();
-            if !piece.is_empty() {
-                if !text.is_empty() {
-                    text.push(' ');
-                }
-                text.push_str(piece);
-            }
-        }
-        text
+        join(self.texts.iter().map(String::as_str).chain([rest_text]))
     }
+}
+
+/// Joins run texts like the runs of one transcription.
+fn join<'a>(pieces: impl Iterator<Item = &'a str>) -> String {
+    let mut text = String::new();
+    for piece in pieces {
+        let piece = piece.trim();
+        if !piece.is_empty() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(piece);
+        }
+    }
+    text
 }

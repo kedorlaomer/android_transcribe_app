@@ -57,6 +57,11 @@ public class RustInputMethodService extends InputMethodService {
     private boolean isRecording = false;
     private boolean pendingSwitchBack = false;
     private String lastStatus = "Initializing...";
+    /** Characters of the text so far shown in the status row while recording. */
+    private static final int PARTIAL_CHARS = 90;
+    // Text transcribed so far during the current recording (see
+    // onPartialText), or null if none yet.
+    private String partialText = null;
     // Key repeat settings
     private static final long REPEAT_INITIAL_DELAY = 400; // ms before repeat starts
     private static final long REPEAT_INTERVAL = 50; // ms between repeats
@@ -446,6 +451,9 @@ public class RustInputMethodService extends InputMethodService {
     }
 
     private void updateRecordButtonUI(boolean recording) {
+        // A new recording starts without text; restoring the recording UI
+        // (onWindowShown) keeps what the running one transcribed so far.
+        if (recording && !isRecording) partialText = null;
         isRecording = recording;
         // Keep the screen awake while recording so it never sleeps mid-capture
         // and cuts the recording short. Cleared automatically once we stop.
@@ -454,7 +462,11 @@ public class RustInputMethodService extends InputMethodService {
         }
         tintRecordButton(recording);
         if (recording) {
-            statusView.setText(R.string.ime_listening);
+            if (partialText != null) {
+                statusView.setText(PartialText.tail(partialText, PARTIAL_CHARS));
+            } else {
+                statusView.setText(R.string.ime_listening);
+            }
             hintView.setText(R.string.ime_tap_to_stop);
         } else {
             statusView.setText(R.string.voice_processing);
@@ -548,6 +560,17 @@ public class RustInputMethodService extends InputMethodService {
         if (hintView != null && !isRecording) {
             hintView.setText(noModel ? R.string.ime_no_model_hint : R.string.ime_tap_to_record);
         }
+    }
+
+    // Called from Rust while recording, with the text transcribed so far
+    public void onPartialText(String text) {
+        mainHandler.post(() -> {
+            if (!isRecording || text == null || text.trim().isEmpty()) return;
+            partialText = text;
+            if (statusView != null) {
+                statusView.setText(PartialText.tail(partialText, PARTIAL_CHARS));
+            }
+        });
     }
 
     // Called from Rust

@@ -61,6 +61,18 @@ fn notify_text(env: &mut JNIEnv, obj: &JObject, text: &str) {
     }
 }
 
+/// Shows the text of the early runs finished so far while the recording goes
+/// on (`onPartialText`). The target may not implement it; the resulting
+/// exception is cleared rather than left pending.
+fn notify_partial(env: &mut JNIEnv, obj: &JObject, text: &str) {
+    if let Ok(jtxt) = env.new_string(text) {
+        let res = env.call_method(obj, "onPartialText", "(Ljava/lang/String;)V", &[(&jtxt).into()]);
+        if res.is_err() && env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }
+}
+
 pub fn init_session(env: JNIEnv, target: JObject) -> VoiceSessionState {
     android_logger::init_once(
         android_logger::Config::default().with_max_level(log::LevelFilter::Info),
@@ -177,7 +189,11 @@ pub fn start_recording(mut env: JNIEnv, state: &mut VoiceSessionState, auto_stop
 
             let buffer = state.audio_buffer.clone();
             let active = session_active.clone();
-            state.early_runs = Some(std::thread::spawn(move || run_early(buffer, active)));
+            let jvm = state.jvm.clone();
+            let target_ref = state.target_ref.clone();
+            state.early_runs = Some(std::thread::spawn(move || {
+                run_early(buffer, active, jvm, target_ref)
+            }));
 
             // Settings changed in the app since this process loaded the
             // model: reload while the user speaks rather than after.
@@ -313,11 +329,16 @@ pub fn cancel_recording(mut env: JNIEnv, state: &mut VoiceSessionState) {
 /// How often the early-runs worker checks for a run it can transcribe.
 const EARLY_RUN_POLL: Duration = Duration::from_millis(500);
 
-/// Transcribes full runs of the recording in `buffer` while `active`, and
-/// returns them once it ends (after finishing a run in flight). Runs only
-/// with an up-to-date engine; until then the audio waits for the next check
-/// or for the end of the recording.
-fn run_early(buffer: Arc<Mutex<Vec<f32>>>, active: Arc<AtomicBool>) -> EarlyRuns {
+/// Transcribes full runs of the recording in `buffer` while `active`, shows
+/// the text so far after each, and returns them once it ends (after
+/// finishing a run in flight). Runs only with an up-to-date engine; until
+/// then the audio waits for the next check or for the end of the recording.
+fn run_early(
+    buffer: Arc<Mutex<Vec<f32>>>,
+    active: Arc<AtomicBool>,
+    jvm: Arc<jni::JavaVM>,
+    target_ref: GlobalRef,
+) -> EarlyRuns {
     let mut early = EarlyRuns::default();
     while active.load(Ordering::SeqCst) {
         std::thread::sleep(EARLY_RUN_POLL);
@@ -333,7 +354,16 @@ fn run_early(buffer: Arc<Mutex<Vec<f32>>>, active: Arc<AtomicBool>) -> EarlyRuns
         }
         let Some(eng) = engine::get_engine() else { continue };
         match engine::transcribe_shared(&eng, samples) {
-            Ok(text) => early.finished(run, text),
+            Ok(text) => {
+                early.finished(run, text);
+                // Not once the recording ended: the final text follows, and
+                // a canceled recording's text must not show up.
+                if active.load(Ordering::SeqCst) {
+                    if let Ok(mut env) = jvm.attach_current_thread() {
+                        notify_partial(&mut env, target_ref.as_obj(), &early.text_so_far());
+                    }
+                }
+            }
             Err(e) => {
                 log::warn!("early run failed ({}); transcribing after the recording", e);
                 early.failed();

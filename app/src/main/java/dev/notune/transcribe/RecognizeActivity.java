@@ -40,8 +40,13 @@ public class RecognizeActivity extends AppCompatActivity {
         }
     }
 
+    /** Characters of the text so far shown in the panel while recording. */
+    private static final int PARTIAL_CHARS = 60;
+
     private TextView status;
     private boolean isRecording = false;
+    /** Text transcribed so far during this recording, or null if none yet. */
+    private String partialText = null;
     private MicLevelView micLevel;
     private final AudioFocusPauser audioPauser = new AudioFocusPauser();
     private boolean pauseAudioActive = false;
@@ -97,6 +102,7 @@ public class RecognizeActivity extends AppCompatActivity {
 
         initNative(this);
         isRecording = true;
+        partialText = null;
         status.setText(R.string.voice_listening);
         if (isPauseAudioEnabled()) {
             audioPauser.request(this);
@@ -160,9 +166,28 @@ public class RecognizeActivity extends AppCompatActivity {
             if (s != null && s.startsWith("Error")) {
                 status.setText(ModelStore.displayStatus(this, s));
             } else {
-                status.setText(isRecording ? R.string.voice_listening : R.string.voice_processing);
+                showListeningOrProcessing();
             }
         });
+    }
+
+    // Called from Rust while recording, with the text transcribed so far
+    public void onPartialText(String text) {
+        runOnUiThread(() -> {
+            if (!isRecording || text == null || text.trim().isEmpty()) return;
+            partialText = text;
+            showListeningOrProcessing();
+        });
+    }
+
+    private void showListeningOrProcessing() {
+        if (!isRecording) {
+            status.setText(R.string.voice_processing);
+        } else if (partialText != null) {
+            status.setText(PartialText.tail(partialText, PARTIAL_CHARS));
+        } else {
+            status.setText(R.string.voice_listening);
+        }
     }
 
     // Called from Rust with 0..1
