@@ -30,7 +30,8 @@ pub struct EarlyRuns {
     /// End of the audio transcribed so far.
     done_until: usize,
     texts: Vec<String>,
-    /// A run failed; the recording is then transcribed at once after all.
+    /// A run failed; the rest of the recording is then transcribed after it
+    /// ends, so the texts so far (possibly already shown) stay valid.
     failed: bool,
 }
 
@@ -67,7 +68,8 @@ impl EarlyRuns {
         self.texts.push(text);
     }
 
-    /// A run failed: everything is transcribed after the recording instead.
+    /// A run failed: no more early runs; what is left of the recording is
+    /// transcribed after it.
     pub fn failed(&mut self) {
         self.failed = true;
     }
@@ -76,7 +78,7 @@ impl EarlyRuns {
     /// or `None` if no early run is usable and all of it is to be
     /// transcribed as usual. May be empty.
     pub fn rest(&self, recorded: &[f32]) -> Option<Range<usize>> {
-        if self.failed || self.texts.is_empty() {
+        if self.texts.is_empty() {
             return None;
         }
         let end = endpoint::speech_range(recorded).end.max(self.done_until);
@@ -84,8 +86,7 @@ impl EarlyRuns {
     }
 
     /// The text of the early runs finished so far, joined like
-    /// [`EarlyRuns::text`]. Never revised later: the final text starts with it
-    /// (unless a run fails and the recording is transcribed at once).
+    /// [`EarlyRuns::text`]. Never revised later: the final text starts with it.
     pub fn text_so_far(&self) -> String {
         join(self.texts.iter().map(String::as_str))
     }

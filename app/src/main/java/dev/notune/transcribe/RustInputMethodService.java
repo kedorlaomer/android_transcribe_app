@@ -57,11 +57,6 @@ public class RustInputMethodService extends InputMethodService {
     private boolean isRecording = false;
     private boolean pendingSwitchBack = false;
     private String lastStatus = "Initializing...";
-    /** Characters of the text so far shown in the status row while recording. */
-    private static final int PARTIAL_CHARS = 90;
-    // Text transcribed so far during the current recording (see
-    // onPartialText), or null if none yet.
-    private String partialText = null;
     // Key repeat settings
     private static final long REPEAT_INITIAL_DELAY = 400; // ms before repeat starts
     private static final long REPEAT_INTERVAL = 50; // ms between repeats
@@ -87,6 +82,14 @@ public class RustInputMethodService extends InputMethodService {
     // process audio. Flushed from onStartInputView once a field is focused
     // again so the text is never lost.
     private String pendingCommitText = null;
+    // Transcribed text of the current dictation already handed to the editor
+    // (committed, or waiting in pendingCommitText): the early runs' text is
+    // inserted while the user still speaks (onPartialText), and the final
+    // text only adds what follows it.
+    private String dictated = "";
+    // What this dictation committed into the editor, spaces included; used to
+    // select the whole dictation (select_transcription setting).
+    private final StringBuilder committedThisDictation = new StringBuilder();
 
     @Override
     public void onCreate() {
@@ -451,9 +454,12 @@ public class RustInputMethodService extends InputMethodService {
     }
 
     private void updateRecordButtonUI(boolean recording) {
-        // A new recording starts without text; restoring the recording UI
-        // (onWindowShown) keeps what the running one transcribed so far.
-        if (recording && !isRecording) partialText = null;
+        // A new dictation; restoring the recording UI (onWindowShown) keeps
+        // the running one's.
+        if (recording && !isRecording) {
+            dictated = "";
+            committedThisDictation.setLength(0);
+        }
         isRecording = recording;
         // Keep the screen awake while recording so it never sleeps mid-capture
         // and cuts the recording short. Cleared automatically once we stop.
@@ -462,11 +468,7 @@ public class RustInputMethodService extends InputMethodService {
         }
         tintRecordButton(recording);
         if (recording) {
-            if (partialText != null) {
-                statusView.setText(PartialText.tail(partialText, PARTIAL_CHARS));
-            } else {
-                statusView.setText(R.string.ime_listening);
-            }
+            statusView.setText(R.string.ime_listening);
             hintView.setText(R.string.ime_tap_to_stop);
         } else {
             statusView.setText(R.string.voice_processing);
@@ -562,21 +564,50 @@ public class RustInputMethodService extends InputMethodService {
         }
     }
 
-    // Called from Rust while recording, with the text transcribed so far
+    // Called from Rust while recording, with the text transcribed so far. It
+    // is final (the final text starts with it), so the new part goes straight
+    // into the editor.
     public void onPartialText(String text) {
         mainHandler.post(() -> {
-            if (!isRecording || text == null || text.trim().isEmpty()) return;
-            partialText = text;
-            if (statusView != null) {
-                statusView.setText(PartialText.tail(partialText, PARTIAL_CHARS));
-            }
+            if (!isRecording || text == null) return;
+            insertDictated(text);
         });
+    }
+
+    /**
+     * Inserts the part of {@code text}, the dictation's text so far, that was
+     * not inserted yet. Each part ends with a space, so the next one follows
+     * it as one would type. Without a focused editor it waits in
+     * pendingCommitText (see there).
+     */
+    private void insertDictated(String text) {
+        text = text.trim();
+        if (!text.startsWith(dictated)) {
+            // Not expected: the final text starts with the early runs' text.
+            // Insert nothing rather than the dictation twice.
+            Log.w(TAG, "dictated text does not continue the inserted text");
+            return;
+        }
+        String piece = text.substring(dictated.length()).trim();
+        dictated = text;
+        if (piece.isEmpty()) return;
+        String committed = piece + " ";
+        InputConnection ic = getCurrentInputConnection();
+        if (inputActive && ic != null) {
+            commitTranscribedText(ic, committed);
+        } else {
+            // No editor is focused right now (common on long transcribes where
+            // a web field in Firefox/Gemini dropped focus while we processed
+            // audio). Committing now would be silently dropped, so defer the
+            // text until a field is focused again instead of losing it.
+            pendingCommitText = pendingCommitText == null ? committed : pendingCommitText + committed;
+        }
     }
 
     // Called from Rust
     public void onTextTranscribed(String text) {
         mainHandler.post(() -> {
-            if (text == null || text.trim().isEmpty()) {
+            if ((text == null || text.trim().isEmpty()) && dictated.isEmpty()) {
                 // Nothing recognized — don't insert a stray space.
                 updateRecordButtonUI(false);
                 if (statusView != null) statusView.setText(R.string.voice_no_speech);
@@ -587,17 +618,8 @@ public class RustInputMethodService extends InputMethodService {
                 }
                 return;
             }
-            String committed = text + " ";
-            InputConnection ic = getCurrentInputConnection();
-            if (inputActive && ic != null) {
-                commitTranscribedText(ic, committed);
-            } else {
-                // No editor is focused right now (common on long transcribes where
-                // a web field in Firefox/Gemini dropped focus while we processed
-                // audio). Committing now would be silently dropped, so defer the
-                // text until a field is focused again instead of losing it.
-                pendingCommitText = committed;
-            }
+            insertDictated(text == null ? "" : text);
+            selectDictation();
             releaseAudioFocus();
             updateRecordButtonUI(false);
             if (statusView != null) statusView.setText(R.string.ime_tap_to_record);
@@ -608,8 +630,7 @@ public class RustInputMethodService extends InputMethodService {
         });
     }
 
-    // Commits transcribed text into the active input connection, optionally
-    // selecting it afterwards (select_transcription setting).
+    // Commits transcribed text into the active input connection.
     private void commitTranscribedText(InputConnection ic, String committed) {
         // Keep the dictation apart from a word right before the cursor
         // ("hello wor" + "Weather" must not become "hello worWeather").
@@ -619,16 +640,27 @@ public class RustInputMethodService extends InputMethodService {
             committed = " " + committed;
         }
         ic.commitText(committed, 1);
+        committedThisDictation.append(committed);
+    }
 
-        if (!pendingSwitchBack && new File(getFilesDir(), "select_transcription").exists()) {
-            android.view.inputmethod.ExtractedText et = ic.getExtractedText(
-                new android.view.inputmethod.ExtractedTextRequest(), 0);
-            if (et != null) {
-                int end = et.startOffset + et.selectionStart;
-                int start = end - committed.length();
-                if (start >= 0) {
-                    ic.setSelection(start, end);
-                }
+    // Selects the finished dictation (select_transcription setting) if it is
+    // still right before the cursor; the user may have typed or moved the
+    // cursor while speaking.
+    private void selectDictation() {
+        if (pendingSwitchBack || !new File(getFilesDir(), "select_transcription").exists()) return;
+        InputConnection ic = getCurrentInputConnection();
+        if (!inputActive || ic == null || committedThisDictation.length() == 0) return;
+        String all = committedThisDictation.toString();
+        CharSequence before = ic.getTextBeforeCursor(all.length(), 0);
+        if (before == null || !before.toString().equals(all)) return;
+        int length = all.length();
+        android.view.inputmethod.ExtractedText et = ic.getExtractedText(
+            new android.view.inputmethod.ExtractedTextRequest(), 0);
+        if (et != null) {
+            int end = et.startOffset + et.selectionStart;
+            int start = end - length;
+            if (start >= 0) {
+                ic.setSelection(start, end);
             }
         }
     }

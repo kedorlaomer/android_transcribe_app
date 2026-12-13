@@ -61,9 +61,10 @@ fn notify_text(env: &mut JNIEnv, obj: &JObject, text: &str) {
     }
 }
 
-/// Shows the text of the early runs finished so far while the recording goes
-/// on (`onPartialText`). The target may not implement it; the resulting
-/// exception is cleared rather than left pending.
+/// Hands the text of the early runs finished so far to the target while the
+/// recording goes on (`onPartialText`): the keyboard inserts it, the popup
+/// shows it. The target may not implement it; the resulting exception is
+/// cleared rather than left pending.
 fn notify_partial(env: &mut JNIEnv, obj: &JObject, text: &str) {
     if let Ok(jtxt) = env.new_string(text) {
         let res = env.call_method(obj, "onPartialText", "(Ljava/lang/String;)V", &[(&jtxt).into()]);
@@ -329,8 +330,8 @@ pub fn cancel_recording(mut env: JNIEnv, state: &mut VoiceSessionState) {
 /// How often the early-runs worker checks for a run it can transcribe.
 const EARLY_RUN_POLL: Duration = Duration::from_millis(500);
 
-/// Transcribes full runs of the recording in `buffer` while `active`, shows
-/// the text so far after each, and returns them once it ends (after
+/// Transcribes full runs of the recording in `buffer` while `active`, hands
+/// the text so far to the target after each, and returns them once it ends (after
 /// finishing a run in flight). Runs only with an up-to-date engine; until
 /// then the audio waits for the next check or for the end of the recording.
 fn run_early(
@@ -365,7 +366,7 @@ fn run_early(
                 }
             }
             Err(e) => {
-                log::warn!("early run failed ({}); transcribing after the recording", e);
+                log::warn!("early run failed ({}); transcribing the rest after the recording", e);
                 early.failed();
                 break;
             }
