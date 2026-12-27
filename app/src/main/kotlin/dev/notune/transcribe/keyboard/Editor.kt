@@ -13,6 +13,9 @@ internal class Editor(private val service: InputMethodService) {
     /** Where the last inserted text stands selected, or null. */
     private var ownSelection: IntRange? = null
 
+    /** What the running dictation has inserted so far, with its spaces. */
+    private val dictated = StringBuilder()
+
     /** What a finger is doing on the space bar or the delete key, and where its text begins in the field. */
     private var slide: Slide? = null
     private var slideOffset = 0
@@ -34,7 +37,12 @@ internal class Editor(private val service: InputMethodService) {
         slide = null
     }
 
-    /** Inserts dictated [text] with fitting spaces. Returns false when there is no field to take it. */
+    fun onNewDictation() = dictated.clear()
+
+    /**
+     * Inserts dictated [text], which may be a part of a dictation, with fitting spaces. [select] then
+     * selects the whole dictation. Returns false when there is no field to take it.
+     */
     fun insert(text: String, select: Boolean): Boolean {
         val connection = service.currentInputConnection ?: return false
         connection.beginBatchEdit()
@@ -42,11 +50,14 @@ internal class Editor(private val service: InputMethodService) {
             releaseSelection()
             connection.finishComposingText()
             val fitted = TextJoiner.fit(connection.getTextBeforeCursor(64, 0), text, connection.getTextAfterCursor(16, 0))
-            if (!connection.commitText(fitted, 1)) return false
+            if (text.isNotEmpty() && !connection.commitText(fitted, 1)) return false
+            dictated.append(fitted)
             if (select) {
+                // The user may have typed or moved the cursor between the parts.
+                val whole = connection.getTextBeforeCursor(dictated.length, 0)?.toString() == dictated.toString()
                 val field = connection.getExtractedText(ExtractedTextRequest(), 0) ?: return true
                 val end = field.startOffset + field.selectionEnd
-                val start = end - fitted.length
+                val start = end - if (whole) dictated.length else fitted.length
                 if (start >= 0) {
                     ownSelection = IntRange(start, end)
                     ownSelectionSeen = false

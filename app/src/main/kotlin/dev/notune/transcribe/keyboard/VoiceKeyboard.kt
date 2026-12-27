@@ -42,6 +42,7 @@ open class VoiceKeyboard : InputMethodService() {
     private var shown = false
     private var field = 0  // counts up whenever another text field gets the focus
     private var watching: Job? = null
+    private var inserted = 0  // characters of the running dictation that are in the field already
 
     override fun onCreate() {
         super.onCreate()
@@ -150,6 +151,8 @@ open class VoiceKeyboard : InputMethodService() {
         if (keys.missing.value != null) return openApp()
         val dictation = app.dictations.start()
         keys.dictation.value = dictation
+        inserted = 0
+        editor.onNewDictation()
         window.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (app.settings.recordWhenHidden.value) {
             // Only possible while the keyboard is visible, so before it is needed.
@@ -159,12 +162,19 @@ open class VoiceKeyboard : InputMethodService() {
         watch(dictation)
     }
 
-    /** Waits for the text and puts it into the field in which the dictation began. */
+    /** Puts the text into the field in which the dictation began, piece by piece while the user still talks. */
     private fun watch(dictation: Dictation) {
         val target = field
         watching?.cancel()
         watching = scope.launch {
+            val early = launch {
+                dictation.textSoFar.collect { text ->
+                    val rest = text.drop(inserted).trim()
+                    if (rest.isNotEmpty() && shown && field == target && editor.insert(rest, select = false)) inserted = text.length
+                }
+            }
             val result = dictation.await()
+            early.cancel()
             // The second tap of a double tap must not land on the other keyboard.
             keys.leaving.value?.let { delay(it + DOUBLE_TAP - SystemClock.uptimeMillis()) }
             onDictationOver()
@@ -175,8 +185,9 @@ open class VoiceKeyboard : InputMethodService() {
                     val sameField = shown && field == target
                     // The other keyboard would replace a selected text with the first letter typed.
                     val select = app.settings.selectInsertedText.value && !leaving
-                    if (!sameField || !editor.insert(result.text, select)) {
-                        app.pendingText.add(result.text)  // and stay, because it is offered here
+                    val rest = result.text.drop(inserted).trim()
+                    if ((!sameField || !editor.insert(rest, select)) && rest.isNotEmpty()) {
+                        app.pendingText.add(rest)  // and stay, because it is offered here
                     } else if (leaving) {
                         switchAway()
                     }
@@ -285,10 +296,11 @@ open class VoiceKeyboard : InputMethodService() {
         val dictation = keys.dictation.value
         if (dictation != null && watching?.isActive == true) {
             val app = app
+            val inserted = inserted
             if (dictation.state.value == State.Recording) dictation.stop()
             DictationService.start(app, recording = false)  // Android soon freezes apps without one
             app.scope.launch(Dispatchers.Main) {
-                (dictation.await() as? Finished.Text)?.let { app.pendingText.add(it.text) }
+                (dictation.await() as? Finished.Text)?.text?.drop(inserted)?.trim()?.ifEmpty { null }?.let(app.pendingText::add)
                 DictationService.stop()
             }
         }
