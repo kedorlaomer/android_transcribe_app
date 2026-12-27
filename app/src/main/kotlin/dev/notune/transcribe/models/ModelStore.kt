@@ -85,14 +85,16 @@ class ModelStore(private val context: Context) {
     }
 
     private fun list(): List<InstalledModel> {
+        // The NPU build has its own models and no others. Imported ones, also those of an older version,
+        // run on the CPU and would answer in any language, so they are never a silent replacement.
+        if (BuildConfig.NPU) return listOfNotNull(npu())
         val imported = folder.listFiles { file -> file.name.endsWith(SUFFIX) }.orEmpty()
             .map { InstalledModel(it.name, titleOf(it.name), it, it.length(), it.lastModified()) }
             .sortedBy { it.title.lowercase() }
-        return listOfNotNull(npu(), included) + imported
+        return listOfNotNull(included) + imported
     }
 
     private fun npu(): InstalledModel? {
-        if (!BuildConfig.NPU) return null
         val media = context.externalMediaDirs.firstOrNull() ?: return null
         val npu = NpuModels(File(media, "models"))
         return if (npu.languages.isEmpty()) null else InstalledModel(NPU_ID, NPU_TITLE, null, npu.size, npu.version, npu)

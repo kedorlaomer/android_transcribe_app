@@ -19,9 +19,11 @@ On FLEURS (100 clips per language; English: 650 British clips from OpenSLR 83) t
 
 ## Phones
 
-Only the Snapdragon 8s Gen 4 is tested. The models are compiled for one generation of the NPU, Hexagon v73, and the APK only has the libraries for that one. Elsewhere the NPU model does not load; imported models still run on the CPU.
+Only the Snapdragon 8s Gen 4 is tested. The models are compiled for one generation of the NPU, Hexagon v73, and the APK only has the libraries for that one. Elsewhere the models do not load.
 
 ## Models
+
+This build uses these models and no others. Imported ones, also those of an earlier version, are ignored: they would run on the CPU and answer in any language. If the NPU models are missing or do not load, the app says so.
 
 They are too large to import. Copy them to `Android/media/dev.notune.transcribe.dev/models/` and restart the app, which then lists them as one model, "Whisper Large v3 Turbo (NPU)". Android deletes this folder when the app is uninstalled.
 

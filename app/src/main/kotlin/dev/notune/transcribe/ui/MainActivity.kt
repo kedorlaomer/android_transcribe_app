@@ -31,6 +31,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.IntentCompat
 import androidx.core.net.toUri
 import androidx.lifecycle.lifecycleScope
+import dev.notune.transcribe.BuildConfig
 import dev.notune.transcribe.R
 import dev.notune.transcribe.app
 import kotlinx.coroutines.launch
@@ -142,7 +143,7 @@ class MainActivity : ComponentActivity() {
 
     private fun openModel(source: Uri) {
         open(SCREEN_MODELS)
-        app.modelImport.start(source)
+        if (!BuildConfig.NPU) app.modelImport.start(source)
     }
 
     fun openFile(source: Uri) {

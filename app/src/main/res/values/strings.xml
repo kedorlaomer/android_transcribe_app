@@ -86,6 +86,7 @@
     <string name="first_model_2">2. Wait until the download is complete.</string>
     <string name="first_model_3">3. Open the downloaded file with this app. Or come back here, tap “Import a model file” and choose it.</string>
     <string name="download_named">Download %1$s</string>
+    <string name="npu_models_missing" translatable="false">The NPU models are missing. Copy them to Android/media/%1$s/models and restart the app.</string>
     <string name="models_installed">On this phone</string>
     <string name="model_included">Included</string>
     <string name="model_present">Already on this phone</string>

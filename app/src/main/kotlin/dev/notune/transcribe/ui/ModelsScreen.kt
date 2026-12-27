@@ -46,6 +46,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.notune.transcribe.BuildConfig
 import dev.notune.transcribe.R
 import dev.notune.transcribe.app
 import dev.notune.transcribe.engine.LanguageChoice
@@ -85,7 +86,11 @@ fun ModelsScreen(activity: MainActivity) {
     DisposableEffect(Unit) { onDispose { if (!activity.isChangingConfigurations) app.modelImport.dismiss() } }
 
     ScrollScreen(stringResource(R.string.model), activity::back) {
-        if (models.isEmpty()) {
+        if (models.isEmpty() && BuildConfig.NPU) {
+            SectionCard(color = MaterialTheme.colorScheme.errorContainer) {
+                Text(stringResource(R.string.npu_models_missing, activity.packageName), Modifier.padding(20.dp, 12.dp), style = MaterialTheme.typography.bodyLarge)
+            }
+        } else if (models.isEmpty()) {
             SectionCard(color = MaterialTheme.colorScheme.primaryContainer) {
                 Column(Modifier.padding(20.dp, 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(stringResource(R.string.first_model_title), style = MaterialTheme.typography.titleLarge)
@@ -100,7 +105,7 @@ fun ModelsScreen(activity: MainActivity) {
             }
         }
 
-        SectionCard {
+        if (models.isNotEmpty() || !BuildConfig.NPU) SectionCard {
             if (models.isNotEmpty()) SectionTitle(stringResource(R.string.models_installed))
             Column(Modifier.selectableGroup()) {
                 for (model in models) {
@@ -112,7 +117,7 @@ fun ModelsScreen(activity: MainActivity) {
                     }, onDelete = { deleting = model })
                 }
             }
-            ImportRow(app.modelImport, import, onPick = pick)
+            if (!BuildConfig.NPU) ImportRow(app.modelImport, import, onPick = pick)
         }
 
         if (selected != null) {
@@ -141,7 +146,7 @@ fun ModelsScreen(activity: MainActivity) {
             SpeedCard(app.speedTest)
         }
 
-        SectionCard {
+        if (!BuildConfig.NPU) SectionCard {
             SectionTitle(stringResource(R.string.models_recommended))
             Text(
                 stringResource(R.string.models_recommended_text),
