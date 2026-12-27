@@ -8,14 +8,20 @@ import dev.notune.transcribe.engine.Cpu
 import dev.notune.transcribe.engine.EmbeddedFile
 import dev.notune.transcribe.engine.ModelInfo
 import dev.notune.transcribe.engine.Native
+import dev.notune.transcribe.engine.NpuModels
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 
-/** [file] is null for the model inside the app. [version] changes when a file is replaced. */
-data class InstalledModel(val id: String, val title: String, val file: File?, val size: Long, val version: Long)
+/**
+ * [file] is null for the model inside the app and for [npu], which stands for all models of the NPU build.
+ * [version] changes when a file is replaced.
+ */
+data class InstalledModel(
+    val id: String, val title: String, val file: File?, val size: Long, val version: Long, val npu: NpuModels? = null,
+)
 
 /** The models on this phone and which one is in use. */
 class ModelStore(private val context: Context) {
@@ -82,7 +88,14 @@ class ModelStore(private val context: Context) {
         val imported = folder.listFiles { file -> file.name.endsWith(SUFFIX) }.orEmpty()
             .map { InstalledModel(it.name, titleOf(it.name), it, it.length(), it.lastModified()) }
             .sortedBy { it.title.lowercase() }
-        return listOfNotNull(included) + imported
+        return listOfNotNull(npu(), included) + imported
+    }
+
+    private fun npu(): InstalledModel? {
+        if (!BuildConfig.NPU) return null
+        val media = context.externalMediaDirs.firstOrNull() ?: return null
+        val npu = NpuModels(File(media, "models"))
+        return if (npu.languages.isEmpty()) null else InstalledModel(NPU_ID, NPU_TITLE, null, npu.size, npu.version, npu)
     }
 
     private fun includedSize(): Long =
@@ -90,7 +103,7 @@ class ModelStore(private val context: Context) {
 
     /** Languages and abilities of a model, read from its header. */
     suspend fun info(model: InstalledModel): ModelInfo? = withContext(Dispatchers.IO) {
-        infoCache[model.id to model.version] ?: runCatching {
+        model.npu?.info ?: infoCache[model.id to model.version] ?: runCatching {
             Cpu.prepare(context)
             val fields = if (model.file == null) {
                 EmbeddedFile.open(context, INCLUDED_ASSET).use { Native.inspect(it.path, IntArray(1)) }
@@ -107,7 +120,7 @@ class ModelStore(private val context: Context) {
 
     /** Notes on disk that [model] is loading, so the next start knows if the app died there. */
     fun <T> guardLoading(model: InstalledModel, load: () -> T): T {
-        if (model.file == null) return load()
+        if (model.id == INCLUDED_ID) return load()
         prefs.edit(commit = true) { putString(LOADING, model.id) }
         try {
             return load()
@@ -147,6 +160,8 @@ class ModelStore(private val context: Context) {
         const val INCLUDED_ID = "included"
         const val INCLUDED_ASSET = "model/included.gguf"
         const val INCLUDED_TITLE = "Parakeet Ultra"
+        private const val NPU_ID = "npu"
+        private const val NPU_TITLE = "Whisper Large v3 Turbo (NPU)"
         private const val SUFFIX = ".gguf"
         private const val SELECTED = "selected"
         private const val LOADING = "loading"

@@ -84,3 +84,13 @@ foreach(VARIANT ${GGML_CPU_VARIANTS})
     set_target_properties(ggml-cpu-${VARIANT} PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
 endforeach()
+
+# The NPU build (npu/build-npu-apk.sh) passes the folder of ONNX Runtime with its QNN execution provider.
+if(NPU_ORT_DIR)
+    add_library(onnxruntime SHARED IMPORTED)
+    set_target_properties(onnxruntime PROPERTIES
+        IMPORTED_LOCATION "${NPU_ORT_DIR}/jni/${ANDROID_ABI}/libonnxruntime.so"
+        INTERFACE_INCLUDE_DIRECTORIES "${NPU_ORT_DIR}/headers")
+    target_sources(offlinevoice PRIVATE npu_whisper.cpp npu_jni.cpp)
+    target_link_libraries(offlinevoice PRIVATE onnxruntime)
+endif()

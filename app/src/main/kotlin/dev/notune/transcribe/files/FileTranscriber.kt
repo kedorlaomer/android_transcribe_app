@@ -11,6 +11,7 @@ import dev.notune.transcribe.dictation.Recording
 import dev.notune.transcribe.dictation.Segmenter
 import dev.notune.transcribe.dictation.toFloats
 import dev.notune.transcribe.engine.Engine
+import dev.notune.transcribe.engine.LanguageMemory
 import dev.notune.transcribe.engine.EngineException
 import dev.notune.transcribe.engine.TextJoiner
 import dev.notune.transcribe.engine.Vad
@@ -141,15 +142,16 @@ class FileTranscriber(private val context: Context, private val engine: Engine, 
                 pieces.close(e)
             }
         }
+        val memory = LanguageMemory()
         for (piece in pieces) {
-            val text = engine.transcribe(piece.audio.toFloats(), Engine.Priority.FILE)
+            val text = engine.transcribe(piece.audio.toFloats(), Engine.Priority.FILE, memory = memory)
             append(run, text, piece.newParagraph, piece.progress)
         }
     }
 
     private suspend fun split(run: Int, decoder: AudioDecoder, pieces: Channel<Piece>) {
         val recording = Recording()
-        val segmenter = Segmenter(Vad.FRAME)
+        val segmenter = Segmenter(Vad.FRAME, engine.limits)
         var frame = FloatArray(Vad.FRAME)
         var filled = 0
         var lastEnd = 0L

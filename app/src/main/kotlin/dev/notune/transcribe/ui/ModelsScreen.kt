@@ -195,7 +195,7 @@ private fun size(bytes: Long): String = Formatter.formatShortFileSize(LocalConte
 @Composable
 private fun ModelRow(model: InstalledModel, selected: Boolean, onSelect: () -> Unit, onDelete: () -> Unit) {
     val details = listOfNotNull(
-        if (model.file == null) stringResource(R.string.model_included) else null,
+        if (model.file == null && model.npu == null) stringResource(R.string.model_included) else null,
         if (model.size > 0) size(model.size) else null,
     ).joinToString(" · ")
     Row(verticalAlignment = Alignment.CenterVertically) {

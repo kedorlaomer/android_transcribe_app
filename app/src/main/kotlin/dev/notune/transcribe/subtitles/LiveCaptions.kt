@@ -5,6 +5,7 @@ import android.util.Log
 import dev.notune.transcribe.BuildConfig
 import dev.notune.transcribe.engine.Engine
 import dev.notune.transcribe.engine.EngineException
+import dev.notune.transcribe.engine.LanguageMemory
 import dev.notune.transcribe.engine.TextJoiner
 import dev.notune.transcribe.engine.Vad
 import kotlinx.coroutines.channels.Channel
@@ -37,6 +38,7 @@ class LiveCaptions(private val engine: Engine, private val vad: Vad) {
     private var hasSpeech = false
 
     private val steady = SteadyText()
+    private val memory = LanguageMemory()
     private var stream: Engine.LiveStream? = null
     private var streams: Boolean? = null  // whether the model has a live mode; null when not known yet
     private var streamed = ""  // text of the stream that is already shown
@@ -155,7 +157,7 @@ class LiveCaptions(private val engine: Engine, private val vad: Vad) {
     private suspend fun recognize(count: Int): String {
         val audio = join(window.take(count))
         val start = SystemClock.elapsedRealtime()
-        val text = engine.transcribe(audio, Engine.Priority.SUBTITLES)
+        val text = engine.transcribe(audio, Engine.Priority.SUBTITLES, memory = memory)
         val took = SystemClock.elapsedRealtime() - start
         if (BuildConfig.DEBUG) Log.d("OfflineVoice", "subtitles: ${count * 32} ms of sound took $took ms")
         slow = took > SLOW_MILLIS

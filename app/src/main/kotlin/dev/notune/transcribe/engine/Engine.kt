@@ -2,10 +2,12 @@ package dev.notune.transcribe.engine
 
 import android.content.Context
 import android.util.Log
+import dev.notune.transcribe.dictation.Segmenter
 import dev.notune.transcribe.models.InstalledModel
 import dev.notune.transcribe.models.ModelStore
 import dev.notune.transcribe.settings.Settings
 import java.io.Closeable
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -39,7 +41,8 @@ class Engine(
 ) {
     enum class Priority { DICTATION, SUBTITLES, SPEED_TEST, FILE }
 
-    private class Loaded(val model: InstalledModel, val handle: Long, val info: ModelInfo)
+    /** Runs on the CPU with [handle], or on the NPU. */
+    private class Loaded(val model: InstalledModel, val handle: Long, val info: ModelInfo, val npu: NpuRecognizer? = null)
 
     private object Preempted
 
@@ -79,6 +82,10 @@ class Engine(
         }
     }
 
+    /** How to cut speech for the model in use. */
+    val limits: Segmenter.Limits
+        get() = if (models.selected()?.npu != null) NPU_LIMITS else Segmenter.Limits()
+
     /** Less urgent work pauses until this is closed. */
     fun hold(priority: Priority): Closeable = gate.hold(priority.ordinal)
 
@@ -86,8 +93,11 @@ class Engine(
      * Turn up to half a minute of 16 kHz audio into text.
      *
      * [languageHint] is the language the asking app expects, if it said so.
+     * The pieces of one recording share a [memory].
      */
-    suspend fun transcribe(pcm: FloatArray, priority: Priority, languageHint: String? = null): String {
+    suspend fun transcribe(
+        pcm: FloatArray, priority: Priority, languageHint: String? = null, memory: LanguageMemory = LanguageMemory(),
+    ): String {
         val audio = if (pcm.size < SAMPLE_RATE) pcm.copyOf(SAMPLE_RATE) else pcm
         val status = IntArray(1)
         val text = turn(priority) { number ->
@@ -100,8 +110,16 @@ class Engine(
                 cancelRun(number)
             }
             try {
-                Native.run(model.handle, number, audio, audio.size, language, if (translate) "en" else null, status)
-                    .toString(Charsets.UTF_8).trim()
+                if (model.npu != null) {
+                    val text = model.npu.run(number, audio, NpuLanguage.entries.firstOrNull { it.code == language }, memory)
+                    status[0] = if (text == null) Native.ABORTED else Native.OK
+                    text.orEmpty()
+                } else {
+                    Native.run(model.handle, number, audio, audio.size, language, if (translate) "en" else null, status)
+                        .toString(Charsets.UTF_8).trim()
+                }
+            } catch (e: IOException) {
+                throw EngineException(EngineException.Reason.FAILED, "NPU: ${e.message}")
             } finally {
                 watchdog.cancel()
             }
@@ -112,8 +130,8 @@ class Engine(
             Native.TRUNCATED, Native.REPETITION -> {
                 if (audio.size < 4 * SAMPLE_RATE) return text
                 val cut = quietestPoint(audio)
-                val first = transcribe(audio.copyOfRange(0, cut), priority, languageHint)
-                TextJoiner.join(listOf(first, transcribe(audio.copyOfRange(cut, audio.size), priority, languageHint)))
+                val first = transcribe(audio.copyOfRange(0, cut), priority, languageHint, memory)
+                TextJoiner.join(listOf(first, transcribe(audio.copyOfRange(cut, audio.size), priority, languageHint, memory)))
             }
             else -> throw EngineException(EngineException.Reason.FAILED, Native.statusText(status[0]))
         }
@@ -150,7 +168,7 @@ class Engine(
     }
 
     private fun cancelRun(number: Long) {
-        synchronized(loadedLock) { loaded?.let { Native.cancel(it.handle, number) } }
+        synchronized(loadedLock) { loaded?.let { if (it.npu != null) NpuNative.cancel(number) else Native.cancel(it.handle, number) } }
     }
 
     // ---- Everything below runs on the engine thread. ----
@@ -178,6 +196,7 @@ class Engine(
         _loading.value = true
         try {
             Cpu.prepare(context)
+            if (model.npu != null) return loadOnNpu(model, model.npu)
             val status = IntArray(1)
             // Should the process die in here, the next start knows which model to avoid.
             val handle = models.guardLoading(model) {
@@ -199,9 +218,22 @@ class Engine(
         }
     }
 
+    private fun loadOnNpu(model: InstalledModel, npu: NpuModels): Loaded? {
+        val language = LanguageChoice.resolve(npu.info, settings.language.value, emptyList())
+        val recognizer = try {
+            models.guardLoading(model) { NpuRecognizer(context, npu, npu.languages.firstOrNull { it.code == language }) }
+        } catch (e: IOException) {
+            Log.e(TAG, "${model.title}: ${e.message}")
+            return null
+        }
+        val result = Loaded(model, 0, npu.info, recognizer)
+        synchronized(loadedLock) { loaded = result }
+        return result
+    }
+
     private fun unload() {
         val old = synchronized(loadedLock) { loaded.also { loaded = null } } ?: return
-        Native.close(old.handle)
+        if (old.npu != null) old.npu.close() else Native.close(old.handle)
         generation++
     }
 
@@ -267,6 +299,9 @@ class Engine(
         const val SAMPLE_RATE = 16_000
         private const val TAG = "OfflineVoice"
         private const val IDLE_MILLIS = 5 * 60_000L
+
+        /** Whisper drifts and repeats itself less in short pieces. */
+        private val NPU_LIMITS = Segmenter.Limits(comfortable = 8f, maximum = 15f)
 
         private fun phoneLanguages(): List<String> {
             val locales = android.content.res.Resources.getSystem().configuration.locales

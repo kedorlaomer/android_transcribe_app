@@ -8,6 +8,9 @@ plugins {
 fun property(name: String) = providers.gradleProperty(name).get()
 val modelAssets = rootProject.file("speechmodel/src/main/assets")
 
+// Set by npu/build-npu-apk.sh: a folder with ONNX Runtime (ort) and the libraries of the NPU (jniLibs).
+val npuLibraries = providers.gradleProperty("npu.libraries").orNull
+
 android {
     namespace = "dev.notune.transcribe"
     compileSdk {
@@ -23,11 +26,15 @@ android {
         versionName = property("app.versionName")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += if (npuLibraries == null) listOf("arm64-v8a", "x86_64") else listOf("arm64-v8a")
         }
+        buildConfigField("boolean", "NPU", "${npuLibraries != null}")
+        manifestPlaceholders["appLabel"] = if (npuLibraries == null) "@string/app_name" else "Voice Input (dev)"
+        manifestPlaceholders["keyboardLabel"] = if (npuLibraries == null) "@string/voice_keyboard_label" else "Voice Input (dev)"
         externalNativeBuild {
             cmake {
                 arguments += listOf("-DANDROID_STL=c++_shared")
+                if (npuLibraries != null) arguments += "-DNPU_ORT_DIR=$npuLibraries/ort"
                 targets += "offlinevoice"
             }
         }
@@ -63,6 +70,7 @@ android {
     // people choose another one for this app, and the app cannot load it later.
     bundle.language.enableSplit = false
     sourceSets.getByName("complete").assets.srcDir(modelAssets)
+    if (npuLibraries != null) sourceSets.getByName("main").jniLibs.srcDir("$npuLibraries/jniLibs")
 
     androidResources {
         noCompress += "gguf"
@@ -82,7 +90,8 @@ android {
     buildTypes {
         // Next to the released app on the same phone.
         debug {
-            applicationIdSuffix = ".debug"
+            // The NPU build keeps the name under which its models are on the phone.
+            applicationIdSuffix = if (npuLibraries == null) ".debug" else ".dev"
         }
         release {
             isMinifyEnabled = true
@@ -103,6 +112,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     packaging {
+        // The NPU loads its half of the libraries as files, so they cannot stay inside the APK.
+        jniLibs.useLegacyPackaging = npuLibraries != null
         resources.excludes += listOf("META-INF/*.version", "META-INF/**/LICENSE*", "kotlin/**", "DebugProbesKt.bin")
     }
     // Keeps the APK identical between builds (F-Droid checks this).

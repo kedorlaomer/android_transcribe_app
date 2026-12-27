@@ -5,6 +5,7 @@ import android.util.Log
 import dev.notune.transcribe.audio.AudioInput
 import dev.notune.transcribe.engine.Engine
 import dev.notune.transcribe.engine.EngineException
+import dev.notune.transcribe.engine.LanguageMemory
 import dev.notune.transcribe.engine.TextJoiner
 import dev.notune.transcribe.engine.Vad
 import java.io.Closeable
@@ -76,6 +77,7 @@ class Dictation(
     private val frames = Channel<ShortArray>(Channel.UNLIMITED)
     private val pieces = Channel<ShortArray>(Channel.UNLIMITED)
     private val texts = mutableListOf<String>()
+    private val memory = LanguageMemory()
     private val unfinished = ArrayDeque<ShortArray>()  // what a failed run left over
     private var hold: Closeable? = null
     private var work: Job? = null
@@ -144,7 +146,7 @@ class Dictation(
 
     private suspend fun split() {
         val recording = Recording()
-        val segmenter = Segmenter(Vad.FRAME)
+        val segmenter = Segmenter(Vad.FRAME, engine.limits)
         val samples = FloatArray(Vad.FRAME)
         // Without the detector, loudness has to do: words matter more than neat cuts.
         val detector = try {
@@ -178,12 +180,12 @@ class Dictation(
         var problem: Problem? = null
         try {
             while (unfinished.isNotEmpty()) {
-                texts += engine.transcribe(unfinished.first().toFloats(), Engine.Priority.DICTATION, options.languageHint)
+                texts += engine.transcribe(unfinished.first().toFloats(), Engine.Priority.DICTATION, options.languageHint, memory)
                 unfinished.removeFirst()
             }
             for (piece in pieces) {
                 unfinished += piece  // safe until its text is there
-                texts += engine.transcribe(piece.toFloats(), Engine.Priority.DICTATION, options.languageHint)
+                texts += engine.transcribe(piece.toFloats(), Engine.Priority.DICTATION, options.languageHint, memory)
                 unfinished.removeLast()
                 _textSoFar.value = TextJoiner.join(texts)
             }
